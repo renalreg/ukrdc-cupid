@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 #FROM pypy:latest
 
 ENV PYTHONUNBUFFERED=1 \
