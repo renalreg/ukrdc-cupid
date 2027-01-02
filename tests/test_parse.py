@@ -1,6 +1,17 @@
+from concurrent.futures import ThreadPoolExecutor
 import glob
-from ukrdc_cupid.core.parse.xml_validate import validate_rda_xml_string
-from ukrdc_cupid.core.parse.xml_validate import SUPPORTED_VERSIONS
+from unittest.mock import patch
+
+import pytest
+
+from ukrdc_cupid.core.parse import xml_validate
+from ukrdc_cupid.core.parse.xml_validate import (
+    SUPPORTED_VERSIONS,
+    clear_schema_cache,
+    get_validator,
+    load_schema,
+    validate_rda_xml_string,
+)
 
 
 def test_transplant_validation():
@@ -94,3 +105,62 @@ def test_check_tests():
                 clean = False
 
     assert clean
+
+
+def test_schema_validator_is_cached_per_version():
+    clear_schema_cache()
+    version = max(SUPPORTED_VERSIONS)
+
+    with patch.object(
+        xml_validate.etree, "XMLSchema", wraps=xml_validate.etree.XMLSchema
+    ) as mock_schema:
+        schema_a, path_a = load_schema(version)
+        schema_b, path_b = load_schema(version)
+        validator = get_validator(version)
+
+    assert schema_a is schema_b
+    assert validator is schema_a
+    assert path_a == path_b
+    assert mock_schema.call_count == 1
+
+    # Clearing the cache forces a fresh schema compile
+    clear_schema_cache()
+    with patch.object(
+        xml_validate.etree, "XMLSchema", wraps=xml_validate.etree.XMLSchema
+    ) as mock_schema:
+        schema_c, _ = load_schema(version)
+
+    assert schema_c is not schema_a
+    assert mock_schema.call_count == 1
+
+
+def test_unsupported_schema_version_raises_value_error():
+    with pytest.raises(ValueError, match="Unsupported schema version"):
+        load_schema("9.9.9")
+
+
+def test_cached_validator_is_thread_safe_for_valid_and_invalid_xml():
+    version = max(SUPPORTED_VERSIONS)
+    with open("tests/xml_files/store_tests/test_0.xml", encoding="utf-8") as handle:
+        valid_xml = handle.read()
+    invalid_xml = valid_xml.replace("<Gender>", "<InvalidElement>").replace(
+        "</Gender>", "</InvalidElement>"
+    )
+
+    clear_schema_cache()
+    # Warm the cache first, then hammer the shared XMLSchema concurrently
+    assert validate_rda_xml_string(valid_xml, schema_version=version) is None
+
+    def run_one(index: int):
+        xml = invalid_xml if index % 2 else valid_xml
+        return index % 2, validate_rda_xml_string(xml, schema_version=version)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(run_one, range(80)))
+
+    for is_invalid, errors in results:
+        if is_invalid:
+            assert errors is not None and len(errors) > 0
+            assert any("InvalidElement" in msg for msg in errors.values())
+        else:
+            assert errors is None

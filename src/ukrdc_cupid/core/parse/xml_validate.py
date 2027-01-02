@@ -1,18 +1,20 @@
 """
-Functions to be called in the validation step. 
+Functions to be called in the validation step.
 These will be made available by the api and callable as its own step. This will enable the validity of the xml to be checked prior to any attempt to load and store it (a much more resource heavy process).
 
 Note that the RDA schema versioning is one behind that of the UKRR Dataset
 """
 
-
+from functools import lru_cache
 import os
 import shutil
+import threading
+from typing import Tuple, Union
+
 from git import Repo
 from lxml import etree  # nosec B410
-from pydantic import Field
-from typing import Tuple, Union
 from platformdirs import user_data_dir
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,9 +27,12 @@ class Settings(BaseSettings):
         BaseSettings (_type_): _description_
     """
 
-    appdata_dir: str = Field(env="APPDATA_DIR", default=user_data_dir())  # type:ignore
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore",)
-    
+    appdata_dir: str = Field(env="APPDATA_DIR", default=user_data_dir())  # type: ignore
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
+    )
+
     schema_repo: str = Field(
         default="https://github.com/renalreg/resources.git",
         validation_alias="SCHEMA_REPO",
@@ -73,6 +78,51 @@ env_variables = Settings()
 
 SUPPORTED_VERSIONS = ["3.3.0", "3.3.1", "3.4.5", "4.0.0", "4.1.0", "4.2.0", "4.3.0"]
 
+_schema_load_lock = threading.Lock()
+
+
+def _resolve_schema_commit(schema_version: str) -> str:
+    if schema_version not in SUPPORTED_VERSIONS:
+        raise ValueError(f"Unsupported schema version {schema_version}")
+    formatted_ver = schema_version.replace(".", "_")
+    return getattr(env_variables, f"v{formatted_ver}_commit")
+
+
+@lru_cache(maxsize=len(SUPPORTED_VERSIONS) * 2)
+def _load_schema_entry(
+    schema_version: str, appdata_dir: str, commit: str
+) -> Tuple[etree.XMLSchema, str, threading.Lock]:
+    formatted_ver = schema_version.replace(".", "_")
+    xsd_file_path = os.path.join(
+        appdata_dir,
+        "ukrdc_rda_schema",
+        "v" + formatted_ver,
+        commit,
+    )
+    ukrdc_path = os.path.join(xsd_file_path, "schema", "ukrdc", "UKRDC.xsd")
+
+    try:
+        xsd_doc = etree.parse(ukrdc_path)  # nosec B320
+    except OSError:
+        download_ukrdc_schema(xsd_file_path, schema_version=schema_version)
+        xsd_doc = etree.parse(ukrdc_path)  # nosec B320
+
+    return etree.XMLSchema(xsd_doc), xsd_file_path, threading.Lock()
+
+
+def _get_cached_schema_entry(
+    schema_version: str,
+) -> Tuple[etree.XMLSchema, str, threading.Lock]:
+    commit = _resolve_schema_commit(schema_version)
+    with _schema_load_lock:
+        return _load_schema_entry(schema_version, env_variables.appdata_dir, commit)
+
+
+def clear_schema_cache() -> None:
+    """Clear the in-memory XMLSchema validator cache."""
+    with _schema_load_lock:
+        _load_schema_entry.cache_clear()
+
 
 def download_ukrdc_schema(filepath: str, schema_version: str) -> None:
     """
@@ -108,9 +158,10 @@ def download_ukrdc_schema(filepath: str, schema_version: str) -> None:
 def load_schema(schema_version: str) -> Tuple[etree.XMLSchema, str]:
     """
     Locate the schema locally and load it into lxml so it can be used for validation.
+    Compiled validators are cached in memory per schema version.
 
     Args:
-        schema_version (int): Major release version of the schema being loaded.
+        schema_version (str): Major release version of the schema being loaded.
 
     Returns:
         tuple: Tuple containing the XSD schema and the file path where it's located.
@@ -118,29 +169,14 @@ def load_schema(schema_version: str) -> Tuple[etree.XMLSchema, str]:
     Raises:
         ValueError: If an unsupported schema version is provided.
     """
+    xml_schema, xsd_file_path, _ = _get_cached_schema_entry(schema_version)
+    return xml_schema, xsd_file_path
 
-    # assemble the information required to load locally stored xsd schema and complain if unsupported version is used
-    if schema_version in SUPPORTED_VERSIONS:
-        formatted_ver = schema_version.replace(".", "_")
-        commit = getattr(env_variables, f"v{formatted_ver}_commit")
-    else:
-        raise ValueError(f"Unsupported schema version {schema_version}")
 
-    xsd_file_path = os.path.join(
-        env_variables.appdata_dir,
-        "ukrdc_rda_schema",
-        "v" + formatted_ver,
-        commit,
-    )
-    ukrdc_path = os.path.join(xsd_file_path, "schema", "ukrdc", "UKRDC.xsd")
-
-    try:
-        xsd_doc = etree.parse(ukrdc_path)  # nosec B320
-    except OSError:
-        download_ukrdc_schema(xsd_file_path, schema_version=schema_version)
-        xsd_doc = etree.parse(ukrdc_path)  # nosec B320
-
-    return etree.XMLSchema(xsd_doc), xsd_file_path
+def get_validator(schema_version: str) -> etree.XMLSchema:
+    """Return the cached lxml XMLSchema validator for the requested schema version."""
+    xml_schema, _, _ = _get_cached_schema_entry(schema_version)
+    return xml_schema
 
 
 def validate_rda_xml_string(
@@ -160,19 +196,20 @@ def validate_rda_xml_string(
     # Load the XML file
     xml_doc = etree.XML(rda_xml.encode())
 
-    # Load the schema
-    xml_schema, _ = load_schema(schema_version)
+    # Load the cached schema and serialize validation/error_log access on this instance
+    xml_schema, _, schema_lock = _get_cached_schema_entry(schema_version)
 
     # Initially catch errors to allow more specific processing of errors
-    try:
-        xml_schema.assertValid(xml_doc)
-        return None
+    with schema_lock:
+        try:
+            xml_schema.assertValid(xml_doc)
+            return None
 
-    except etree.DocumentInvalid:
-        # return errors as dictionary
-        errors = {}
-        ## what reason is there for not just returning the error log
-        for error in xml_schema.error_log:  # type:ignore
-            errors[f"line {error.line}"] = error.message
+        except etree.DocumentInvalid:
+            # return errors as dictionary
+            errors = {}
+            ## what reason is there for not just returning the error log
+            for error in xml_schema.error_log:  # type: ignore
+                errors[f"line {error.line}"] = error.message
 
-        return errors
+            return errors
